@@ -74,6 +74,7 @@ fun MediaScreen(
     var deleteTarget by remember { mutableStateOf<MediaEntry?>(null) }
 
     Scaffold(
+        floatingActionButton = { LookButton() },
         topBar = {
             TopAppBar(
                 title = { Text("Media") },
@@ -89,7 +90,7 @@ fun MediaScreen(
             modifier = Modifier
                 .padding(padding)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (missingPermissions.isNotEmpty()) {

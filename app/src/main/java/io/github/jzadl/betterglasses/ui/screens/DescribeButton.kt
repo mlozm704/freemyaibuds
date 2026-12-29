@@ -1,6 +1,19 @@
 package io.github.jzadl.betterglasses.ui.screens
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.lifecycle.ViewModelProvider
+import io.github.jzadl.betterglasses.domain.ConnectionState
+import io.github.jzadl.betterglasses.ui.MainViewModel
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.compose.foundation.layout.Column
@@ -35,7 +48,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val MODEL = "gemini-flash-latest"
+private const val MODEL = "gemini-3.5-flash-lite"
 private const val PROMPT =
     "Describe en español, en máximo tres frases, lo que se ve en esta foto. " +
         "Si hay texto importante, léelo. No uses formato."
@@ -150,10 +163,129 @@ private class Speaker(context: Context) {
     }
 }
 
+/** Smaller upload, faster answer. */
+private fun shrink(photo: File): ByteArray {
+    val full = BitmapFactory.decodeFile(photo.path) ?: return photo.readBytes()
+    val scale = 1024f / maxOf(full.width, full.height)
+    val small = if (scale < 1f) {
+        Bitmap.createScaledBitmap(full, (full.width * scale).toInt(), (full.height * scale).toInt(), true)
+    } else {
+        full
+    }
+    val out = ByteArrayOutputStream()
+    small.compress(Bitmap.CompressFormat.JPEG, 80, out)
+    return out.toByteArray()
+}
+
+/** One tap: take a photo, download it, close the glasses Wi-Fi, describe it aloud. */
+@Composable
+fun LookButton() {
+    val context = LocalContext.current
+    // Returns the same activity-wide instance the rest of the app uses.
+    val viewModel = remember { ViewModelProvider(context as ComponentActivity)[MainViewModel::class.java] }
+    val scope = rememberCoroutineScope()
+    var stage by remember { mutableStateOf<String?>(null) }
+    var answer by remember { mutableStateOf<String?>(null) }
+    val speaker = remember { Speaker(context.applicationContext) }
+    DisposableEffect(Unit) { onDispose { speaker.close() } }
+
+    fun look() {
+        val apiKey = runCatching { keyFile(context).readText().trim() }.getOrDefault("")
+        if (apiKey.isEmpty()) {
+            answer = "Primero guarda tu clave con el icono de la persona junto a una foto."
+            return
+        }
+        stage = "Tomando la foto…"
+        scope.launch {
+            try {
+                val path = capture(viewModel) { stage = it }
+                stage = "Preguntando a Gemini…"
+                // Give the phone a moment to get its internet back.
+                delay(3_000)
+                val text = withContext(Dispatchers.IO) {
+                    runCatching { askGemini(apiKey, File(path)) }
+                        .getOrElse { askGemini(apiKey, File(path)) }
+                }
+                answer = text
+                speaker.say(text)
+            } catch (cancelled: CancellationException) {
+                if (cancelled !is TimeoutCancellationException) throw cancelled
+                answer = "Las gafas tardaron demasiado. Inténtalo de nuevo."
+                speaker.say(answer.orEmpty())
+            } catch (failure: Exception) {
+                answer = "No se pudo: ${failure.message}"
+                speaker.say(answer.orEmpty())
+            } finally {
+                stage = null
+            }
+        }
+    }
+
+    ExtendedFloatingActionButton(onClick = { if (stage == null) look() }) {
+        Text(stage ?: "¿Qué veo?")
+    }
+
+    answer?.let { text ->
+        AlertDialog(
+            onDismissRequest = { answer = null; speaker.stop() },
+            title = { Text("Gemini") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(text) } },
+            confirmButton = {
+                TextButton(onClick = { answer = null; speaker.stop() }) { Text("Cerrar") }
+            },
+        )
+    }
+}
+
+/** Returns the local path of a freshly taken photo. */
+private suspend fun capture(viewModel: MainViewModel, stage: (String) -> Unit): String {
+    val state = viewModel.state
+    check(state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
+    fun short(name: String) = name.substringAfterLast('/')
+    try {
+        viewModel.takePhoto()
+        withTimeout(20_000) { state.first { !it.capture.busy } }
+        delay(2_000)
+
+        stage("Conectando con las gafas…")
+        val old = state.value.media.catalogue.toSet()
+        if (state.value.media.baseUrl == null) viewModel.startMediaSession() else viewModel.refreshCatalogue()
+        val ready = withTimeout(150_000) {
+            state.first { current ->
+                current.media.error != null ||
+                    (current.media.baseUrl != null && current.media.catalogue.any { it !in old })
+            }
+        }
+        ready.media.error?.let { error(it.userMessage) }
+
+        val name = ready.media.catalogue
+            .filter { it.endsWith(".jpg", ignoreCase = true) }
+            .maxByOrNull { short(it) }
+            ?: error("las gafas no guardaron la foto.")
+        check(ready.media.library.none { short(it.name) == short(name) }) { "no apareció una foto nueva." }
+
+        stage("Descargando la foto…")
+        viewModel.download(name)
+        val done = withTimeout(60_000) {
+            state.first { current ->
+                val transfer = current.media.transfer
+                !transfer.running &&
+                    (transfer.error != null || current.media.library.any { short(it.name) == short(name) })
+            }
+        }
+        done.media.transfer.error?.let { error(it.userMessage) }
+        return done.media.library.first { short(it.name) == short(name) }.localPath
+            ?: error("no se encontró la foto descargada.")
+    } finally {
+        // Always drop the glasses Wi-Fi so the phone can reach the internet.
+        viewModel.endMediaSession()
+    }
+}
+
 private fun askGemini(apiKey: String, photo: File): String {
     val image = JSONObject()
         .put("mime_type", "image/jpeg")
-        .put("data", Base64.encodeToString(photo.readBytes(), Base64.NO_WRAP))
+        .put("data", Base64.encodeToString(shrink(photo), Base64.NO_WRAP))
     val parts = JSONArray()
         .put(JSONObject().put("text", PROMPT))
         .put(JSONObject().put("inline_data", image))
