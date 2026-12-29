@@ -372,6 +372,10 @@ private fun LibraryRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val path = entry.localPath
+            if (path != null && entry.name.endsWith(".jpg", ignoreCase = true)) {
+                DescribeButton(path)
+            }
             IconButton(onClick = onPlay) {
                 Icon(Icons.Outlined.PlayArrow, contentDescription = "Play ${entry.name}")
             }
