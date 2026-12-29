@@ -10,6 +10,8 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import io.github.jzadl.betterglasses.core.AppError
 import io.github.jzadl.betterglasses.domain.P2pPeer
@@ -122,18 +124,40 @@ class WifiP2pController(
             return
         }
         log("p2p connect requested address=$address")
-        // Stock P2pConnector stops any running discovery, clears local
-        // services and deletes persistent groups before connecting;
-        // stale persistent groups make later joins fail on some phones.
-        runCatching {
-            manager.stopPeerDiscovery(channel, actionListener(
-                onSuccess = { proceedToConnect(address) },
-                onFailure = { proceedToConnect(address) },
-            ))
-        }.onFailure { proceedToConnect(address) }
+        // Try several connection styles: some phones answer "internal error"
+        // when discovery is stopped first or when we ask to be group owner.
+        attemptConnect(address, 1)
     }
 
-    private fun proceedToConnect(address: String) {
+    private fun attemptConnect(address: String, attempt: Int) {
+        val manager = manager ?: return
+        val channel = channel ?: return
+        if (attempt < 3) {
+            proceedToConnect(address, attempt)
+            return
+        }
+        runCatching {
+            manager.stopPeerDiscovery(channel, actionListener(
+                onSuccess = { proceedToConnect(address, attempt) },
+                onFailure = { proceedToConnect(address, attempt) },
+            ))
+        }.onFailure { proceedToConnect(address, attempt) }
+    }
+
+    private fun retryConnect(address: String, next: Int) {
+        val manager = manager ?: return
+        val channel = channel ?: return
+        runCatching { manager.cancelConnect(channel, actionListener(onSuccess = { }, onFailure = { })) }
+        Handler(Looper.getMainLooper()).postDelayed({
+            // Rediscover so the peer is fresh before the next attempt.
+            runCatching {
+                manager.discoverPeers(channel, actionListener(onSuccess = { }, onFailure = { }))
+            }
+            Handler(Looper.getMainLooper()).postDelayed({ attemptConnect(address, next) }, 2_000)
+        }, 1_000)
+    }
+
+    private fun proceedToConnect(address: String, attempt: Int) {
         val manager = manager ?: return
         val channel = channel ?: return
         runCatching {
@@ -143,12 +167,14 @@ class WifiP2pController(
         val config = WifiP2pConfig().apply {
             deviceAddress = address
             wps.setup = WpsInfo.PBC
-            // Stock asks to become group owner on Android 10+. The framework
-            // still negotiates the final role, and both roles are accepted.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                groupOwnerIntent = 15
+            // 1: let Android choose. 2: let the glasses own the group.
+            // 3: stock behaviour (phone asks to be owner).
+            when (attempt) {
+                2 -> groupOwnerIntent = 0
+                3 -> groupOwnerIntent = 15
             }
         }
+        log("p2p connect attempt=$attempt")
         _status.update { it.copy(error = null, discovering = false) }
         runCatching {
             manager.connect(channel, config, actionListener(
@@ -158,8 +184,12 @@ class WifiP2pController(
                 },
                 onFailure = { reason ->
                     log("p2p connect failed address=$address reason=$reason (${reasonName(reason)})")
-                    _status.update {
-                        it.copy(error = AppError.Wifi("Could not join the glasses Wi-Fi group (${reasonName(reason)})."))
+                    if (attempt < 3) {
+                        retryConnect(address, attempt + 1)
+                    } else {
+                        _status.update {
+                            it.copy(error = AppError.Wifi("Could not join the glasses Wi-Fi group (${reasonName(reason)})."))
+                        }
                     }
                 },
             ))
