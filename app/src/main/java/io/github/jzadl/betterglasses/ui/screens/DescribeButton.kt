@@ -9,7 +9,6 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.media.ToneGenerator
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,6 +75,12 @@ private const val QUESTION_PROMPT =
     "El audio contiene lo que el usuario pregunta o pide sobre la foto. Respóndele en español, " +
         "breve y sin formato. Si el audio no tiene una pregunta clara, describe la foto en máximo tres frases."
 
+private const val VOICE_PROMPT =
+    "Eres el asistente de voz de unas gafas con cámara. Escucha el audio del usuario. " +
+        "Si para responder necesitas ver lo que tiene enfrente, contesta únicamente la palabra FOTO. " +
+        "Si no, responde en español, en máximo tres frases y sin formato. No tienes acceso a internet: " +
+        "si piden noticias, clima u otros datos en vivo, dilo."
+
 private fun hasMic(context: Context) =
     context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
@@ -95,14 +100,6 @@ private suspend fun recordQuestion(context: Context): ByteArray? {
                 ?.let { audio.setCommunicationDevice(it) }
         }
         delay(1_200) // the Bluetooth microphone needs a moment to open
-        // Beep on the same channel as the microphone, so nothing has to switch before speaking.
-        runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 300)
-            delay(450)
-            tone.release()
-        }
-
         val rate = 16_000
         val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val active = AudioRecord(
@@ -263,6 +260,19 @@ private class Speaker(context: Context) {
         engine?.speak(text, TextToSpeech.QUEUE_ADD, null, "describe")
     }
 
+    /** Speaks and returns only when the speech has finished. */
+    suspend fun sayAndWait(text: String) {
+        var waited = 0
+        while (!ready && waited++ < 20) delay(100)
+        say(text)
+        // Speech can start late over Bluetooth: wait for it to begin, then to finish.
+        var starting = 0
+        while (engine?.isSpeaking != true && starting++ < 30) delay(100)
+        var talking = 0
+        while (engine?.isSpeaking == true && talking++ < 80) delay(100)
+        delay(400)
+    }
+
     fun stop() {
         engine?.stop()
     }
@@ -320,14 +330,31 @@ fun LookButton() {
         stage = "Te escucho…"
         scope.launch {
             try {
-                check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
                 var question: ByteArray? = null
                 if (hasMic(context)) {
                     delay(700) // let the glasses finish their own gesture sound
+                    speaker.sayAndWait("Te escucho")
                     question = withContext(Dispatchers.IO) { recordQuestion(context) }
-                    stage = "Preparando la cámara…"
-                    delay(2_500) // the glasses refuse photos until their microphone is released
+                    stage = "Pensando…"
+                    // Bluetooth switches back to the speaker, and the glasses release the
+                    // microphone (they refuse photos until then).
+                    delay(2_500)
                 }
+                // A spoken question is answered directly unless it needs the camera.
+                val heard = question
+                if (heard != null) {
+                    val reply = withContext(Dispatchers.IO) {
+                        runCatching { askGemini(apiKey, null, heard, timeoutMs = 12_000) }
+                            .getOrElse { askGemini(apiKey, null, heard) }
+                    }
+                    if (reply.trim().trimEnd('.').uppercase() != "FOTO") {
+                        seconds = (System.currentTimeMillis() - started) / 1000
+                        answer = reply
+                        speaker.say(reply)
+                        return@launch
+                    }
+                }
+                check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
                 announce("Tomando foto")
                 // The glasses cannot reuse a session: close any leftover one first.
                 if (viewModel.state.value.media.baseUrl != null) {
@@ -453,16 +480,24 @@ private suspend fun capture(
 
 private fun askGemini(
     apiKey: String,
-    photo: File,
+    photo: File?,
     question: ByteArray? = null,
     timeoutMs: Int = 60_000,
 ): String {
-    val image = JSONObject()
-        .put("mime_type", "image/jpeg")
-        .put("data", Base64.encodeToString(shrink(photo), Base64.NO_WRAP))
-    val parts = JSONArray()
-        .put(JSONObject().put("text", if (question == null) PROMPT else QUESTION_PROMPT))
-        .put(JSONObject().put("inline_data", image))
+    val now = java.text.SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale("es", "MX"))
+        .format(java.util.Date())
+    val prompt = when {
+        photo == null -> "$VOICE_PROMPT Fecha y hora actual: $now."
+        question == null -> PROMPT
+        else -> QUESTION_PROMPT
+    }
+    val parts = JSONArray().put(JSONObject().put("text", prompt))
+    if (photo != null) {
+        val image = JSONObject()
+            .put("mime_type", "image/jpeg")
+            .put("data", Base64.encodeToString(shrink(photo), Base64.NO_WRAP))
+        parts.put(JSONObject().put("inline_data", image))
+    }
     if (question != null) {
         val audio = JSONObject()
             .put("mime_type", "audio/wav")
