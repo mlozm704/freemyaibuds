@@ -2,9 +2,6 @@ package io.github.jzadl.betterglasses.ui.screens
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -207,9 +204,24 @@ fun LookButton() {
         announce("Tomando foto")
         scope.launch {
             try {
-                val path = captureWithRetry(viewModel) { announce(it) }
+                check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
+                // The glasses cannot reuse a session: close any leftover one first.
+                if (viewModel.state.value.media.baseUrl != null) {
+                    viewModel.endMediaSession()
+                    delay(3_000)
+                }
+                val path = try {
+                    capture(viewModel) { announce(it) }
+                } finally {
+                    viewModel.endMediaSession()
+                }
                 announce("Analizando")
-                val text = askKeepingSession(context, viewModel, apiKey, File(path))
+                delay(1_000)
+                val text = withContext(Dispatchers.IO) {
+                    // Short first try: the network may still be coming back.
+                    runCatching { askGemini(apiKey, File(path), timeoutMs = 8_000) }
+                        .getOrElse { askGemini(apiKey, File(path)) }
+                }
                 seconds = (System.currentTimeMillis() - started) / 1000
                 answer = text
                 speaker.say(text)
@@ -244,47 +256,17 @@ fun LookButton() {
 
 private fun short(name: String) = name.substringAfterLast('/')
 
-/** Tries the open session first; if it fails, closes it and starts over once. */
-private suspend fun captureWithRetry(viewModel: MainViewModel, stage: (String) -> Unit): String {
-    check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
-    if (viewModel.state.value.media.baseUrl != null) {
-        try {
-            return capture(viewModel, stage)
-        } catch (cancelled: CancellationException) {
-            if (cancelled !is TimeoutCancellationException) throw cancelled
-        } catch (failure: Exception) {
-            // Fall through to a fresh session.
-        }
-        stage("Reconectando")
-        viewModel.endMediaSession()
-        delay(6_000)
-    }
-    return capture(viewModel, stage)
-}
-
-/** Returns the local path of a freshly taken photo. Leaves the session open. */
+/** Returns the local path of a freshly taken photo. */
 private suspend fun capture(viewModel: MainViewModel, stage: (String) -> Unit): String {
     val state = viewModel.state
-    val wasOpen = state.value.media.baseUrl != null
-    val old = state.value.media.catalogue.toSet()
     viewModel.takePhoto()
     withTimeout(20_000) { state.first { !it.capture.busy } }
-    delay(1_500)
+    delay(1_000)
 
-    if (wasOpen) {
-        // The glasses may need a moment before the new file is listed.
-        var tries = 0
-        while (state.value.media.catalogue.all { it in old }) {
-            check(tries++ < 5 && state.value.media.error == null) { "no apareció la foto nueva." }
-            viewModel.refreshCatalogue()
-            delay(1_500)
-        }
-    } else {
-        stage("Conectando")
-        viewModel.startMediaSession()
-        withTimeout(150_000) {
-            state.first { it.media.error != null || it.media.baseUrl != null }
-        }
+    stage("Conectando")
+    viewModel.startMediaSession()
+    withTimeout(150_000) {
+        state.first { it.media.error != null || it.media.baseUrl != null }
     }
     val ready = state.value
     ready.media.error?.let { error(it.userMessage) }
@@ -308,42 +290,9 @@ private suspend fun capture(viewModel: MainViewModel, stage: (String) -> Unit): 
         ?: error("no se encontró la foto descargada.")
 }
 
-/**
- * Asks Gemini without dropping the glasses Wi-Fi: first over mobile data, then
- * over the default network. Only if both fail is the session closed.
- */
-private suspend fun askKeepingSession(
-    context: Context,
-    viewModel: MainViewModel,
-    apiKey: String,
-    photo: File,
-): String {
-    val manager = context.getSystemService(ConnectivityManager::class.java)
-    val mobile = runCatching {
-        @Suppress("DEPRECATION")
-        manager.allNetworks.firstOrNull { network ->
-            val caps = manager.getNetworkCapabilities(network)
-            caps != null &&
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        }
-    }.getOrNull()
-    val routes: List<Network?> = if (mobile == null) listOf(null) else listOf(mobile, null)
-    for (network in routes) {
-        val result = withContext(Dispatchers.IO) {
-            runCatching { askGemini(apiKey, photo, network, 15_000) }
-        }
-        result.onSuccess { return it }
-    }
-    viewModel.endMediaSession()
-    delay(3_000)
-    return withContext(Dispatchers.IO) { askGemini(apiKey, photo) }
-}
-
 private fun askGemini(
     apiKey: String,
     photo: File,
-    network: Network? = null,
     timeoutMs: Int = 60_000,
 ): String {
     val image = JSONObject()
@@ -355,7 +304,7 @@ private fun askGemini(
     val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
 
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
-    val connection = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+    val connection = url.openConnection() as HttpURLConnection
     try {
         connection.requestMethod = "POST"
         connection.connectTimeout = minOf(timeoutMs, 15_000)
