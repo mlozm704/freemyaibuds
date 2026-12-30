@@ -247,15 +247,27 @@ private class Speaker(context: Context) {
     }
 
     fun say(text: String) {
-        if (ready) engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "describe")
+        if (!ready) return
+        // Short silence first: the Bluetooth speaker takes a moment to wake and clips the first word.
+        engine?.playSilentUtterance(600, TextToSpeech.QUEUE_FLUSH, "lead")
+        engine?.speak(text, TextToSpeech.QUEUE_ADD, null, "describe")
+    }
+
+    /** Speaks after whatever is playing, without cutting it off. */
+    fun add(text: String) {
+        if (ready) engine?.speak(text, TextToSpeech.QUEUE_ADD, null, "extra")
     }
 
     suspend fun sayAndWait(text: String) {
         var waited = 0
         while (!ready && waited++ < 20) delay(100)
         say(text)
+        // Speech can start late over Bluetooth: wait for it to begin, then to finish.
+        var starting = 0
+        while (engine?.isSpeaking != true && starting++ < 30) delay(100)
+        var talking = 0
+        while (engine?.isSpeaking == true && talking++ < 80) delay(100)
         delay(400)
-        while (engine?.isSpeaking == true) delay(100)
     }
 
     fun stop() {
@@ -294,6 +306,7 @@ fun LookButton() {
     var seconds by remember { mutableStateOf(0L) }
     val speaker = remember { Speaker(context.applicationContext) }
     DisposableEffect(Unit) { onDispose { speaker.close() } }
+    var sessionClosedAt by remember { mutableStateOf(0L) }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
@@ -318,8 +331,10 @@ fun LookButton() {
                 check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
                 var question: ByteArray? = null
                 if (hasMic(context)) {
+                    delay(700) // let the glasses finish their own gesture sound
                     speaker.sayAndWait("Te escucho")
                     question = withContext(Dispatchers.IO) { recordQuestion(context) }
+                    delay(1_000) // Bluetooth is switching back from microphone to speaker
                 }
                 announce("Tomando foto")
                 // The glasses cannot reuse a session: close any leftover one first.
@@ -327,10 +342,22 @@ fun LookButton() {
                     viewModel.endMediaSession()
                     delay(3_000)
                 }
-                val path = try {
+                // Give the glasses time to recover from the previous photo.
+                val rest = 5_000 - (System.currentTimeMillis() - sessionClosedAt)
+                if (rest > 0) delay(rest)
+                suspend fun attempt(): String = try {
                     capture(viewModel) { announce(it) }
                 } finally {
                     viewModel.endMediaSession()
+                    sessionClosedAt = System.currentTimeMillis()
+                }
+                val path = try {
+                    attempt()
+                } catch (failure: Exception) {
+                    if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                    announce("Intento otra vez")
+                    delay(5_000)
+                    attempt()
                 }
                 announce("Analizando")
                 delay(1_000)
@@ -358,7 +385,13 @@ fun LookButton() {
     // Touchpad hold on the glasses does the same as tapping the button.
     LaunchedEffect(Unit) {
         val app = context.applicationContext as BetterGlassesApp
-        app.container.glasses.askRequests.collect { if (stage == null) look() }
+        app.container.glasses.askRequests.collect {
+            if (stage == null) {
+                look()
+            } else if (stage?.startsWith("Te escucho") != true) {
+                speaker.add("Espera, sigo trabajando")
+            }
+        }
     }
 
     ExtendedFloatingActionButton(onClick = { if (stage == null) look() }) {
