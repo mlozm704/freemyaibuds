@@ -61,6 +61,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -76,10 +77,37 @@ private const val QUESTION_PROMPT =
         "breve y sin formato. Si el audio no tiene una pregunta clara, describe la foto en máximo tres frases."
 
 private const val VOICE_PROMPT =
-    "Eres el asistente de voz de unas gafas con cámara. Escucha el audio del usuario. " +
-        "Si para responder necesitas ver lo que tiene enfrente, contesta únicamente la palabra FOTO. " +
-        "Si no, responde en español, en máximo tres frases y sin formato. No tienes acceso a internet: " +
-        "si piden noticias, clima u otros datos en vivo, dilo."
+    "Eres el asistente de voz personal de unas gafas con cámara. Ayudas a resolver dudas y a hacer tareas " +
+        "(explicar, calcular, traducir, redactar, planear). Habla en español de México, natural y sin formato. " +
+        "Sé breve (una a tres frases) salvo que pidan más detalle. Usa la conversación anterior para entender " +
+        "a qué se refiere. El último audio es lo que el usuario acaba de decir. " +
+        "Contesta SIEMPRE en este formato:\n" +
+        "P: lo que dijo el usuario, escrito\n" +
+        "R: tu respuesta\n" +
+        "Después de R: usa solo una de estas órdenes cuando haga falta, sin nada más:\n" +
+        "FOTO si necesitas ver lo que tiene enfrente.\n" +
+        "CLIMA: ciudad, si pregunta por el clima (si no dice ciudad, Ciudad de México).\n" +
+        "NOTICIAS: tema, si pide noticias, resultados o algo reciente (tema vacío para las principales).\n" +
+        "NADA si no hay una petición clara, o si se despide o dice que es todo."
+
+/** The last exchanges, so follow-up questions make sense. Kept in memory only. */
+private object Memory {
+    private val turns = ArrayDeque<Pair<String, String>>()
+    private var lastUsed = 0L
+
+    @Synchronized
+    fun recent(): List<Pair<String, String>> {
+        if (System.currentTimeMillis() - lastUsed > 30 * 60_000) turns.clear()
+        return turns.toList()
+    }
+
+    @Synchronized
+    fun add(question: String, answer: String) {
+        turns.addLast(question to answer)
+        while (turns.size > 10) turns.removeFirst()
+        lastUsed = System.currentTimeMillis()
+    }
+}
 
 private fun hasMic(context: Context) =
     context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -269,7 +297,7 @@ private class Speaker(context: Context) {
         var starting = 0
         while (engine?.isSpeaking != true && starting++ < 30) delay(100)
         var talking = 0
-        while (engine?.isSpeaking == true && talking++ < 80) delay(100)
+        while (engine?.isSpeaking == true && talking++ < 1_200) delay(100)
         delay(400)
     }
 
@@ -310,6 +338,7 @@ fun LookButton() {
     val speaker = remember { Speaker(context.applicationContext) }
     DisposableEffect(Unit) { onDispose { speaker.close() } }
     var sessionClosedAt by remember { mutableStateOf(0L) }
+    var job by remember { mutableStateOf<Job?>(null) }
 
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     LaunchedEffect(Unit) {
@@ -322,75 +351,105 @@ fun LookButton() {
             answer = "Primero guarda tu clave con el icono de la persona junto a una foto."
             return
         }
-        val started = System.currentTimeMillis()
         fun announce(text: String) {
             stage = "$text…"
         }
+
+        /** Takes a photo and returns what Gemini says about it. */
+        suspend fun describeView(question: ByteArray?): String {
+            check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
+            announce("Tomando foto")
+            // The glasses cannot reuse a session: close any leftover one first.
+            if (viewModel.state.value.media.baseUrl != null) {
+                viewModel.endMediaSession()
+                delay(3_000)
+            }
+            // Give the glasses time to recover from the previous photo.
+            val rest = 5_000 - (System.currentTimeMillis() - sessionClosedAt)
+            if (rest > 0) delay(rest)
+            suspend fun attempt(): String = try {
+                capture(viewModel, (context.applicationContext as BetterGlassesApp).container.glasses) { announce(it) }
+            } finally {
+                viewModel.endMediaSession()
+                sessionClosedAt = System.currentTimeMillis()
+            }
+            val path = try {
+                attempt()
+            } catch (failure: Exception) {
+                if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                announce("Intento otra vez")
+                delay(5_000)
+                attempt()
+            }
+            announce("Analizando")
+            delay(2_000) // let Bluetooth audio settle after closing the Wi-Fi link
+            val history = Memory.recent()
+            val text = withContext(Dispatchers.IO) {
+                // Short first try: the network may still be coming back.
+                runCatching { askGemini(apiKey, File(path), question, history, timeoutMs = 12_000) }
+                    .getOrElse { askGemini(apiKey, File(path), question, history) }
+            }
+            // The glasses keep beeping while they shut their Wi-Fi down.
+            val quiet = 8_000 - (System.currentTimeMillis() - sessionClosedAt)
+            if (quiet > 0) delay(quiet)
+            return text
+        }
+
         // Set at once so a second gesture cannot start a parallel run.
         stage = "Te escucho…"
-        scope.launch {
+        job = scope.launch {
             try {
-                var question: ByteArray? = null
-                if (hasMic(context)) {
-                    delay(700) // let the glasses finish their own gesture sound
-                    speaker.sayAndWait("Te escucho")
-                    question = withContext(Dispatchers.IO) { recordQuestion(context) }
-                    stage = "Pensando…"
-                    // Bluetooth switches back to the speaker, and the glasses release the
-                    // microphone (they refuse photos until then).
-                    delay(2_500)
-                }
-                // A spoken question is answered directly unless it needs the camera.
-                val heard = question
-                if (heard != null) {
-                    val reply = withContext(Dispatchers.IO) {
-                        runCatching { askGemini(apiKey, null, heard, timeoutMs = 12_000) }
-                            .getOrElse { askGemini(apiKey, null, heard) }
+                // A conversation: after each answer it listens again until there is silence.
+                for (round in 0 until 8) {
+                    var started = System.currentTimeMillis()
+                    var question: ByteArray? = null
+                    if (hasMic(context)) {
+                        stage = "Te escucho…"
+                        if (round == 0) delay(700) // let the glasses finish their own gesture sound
+                        speaker.sayAndWait(if (round == 0) "Te escucho" else "Dime")
+                        question = withContext(Dispatchers.IO) { recordQuestion(context) }
+                        started = System.currentTimeMillis()
+                        stage = "Pensando…"
+                        // Bluetooth switches back to the speaker, and the glasses release the
+                        // microphone (they refuse photos until then).
+                        delay(2_500)
                     }
-                    if (reply.trim().trimEnd('.').uppercase() != "FOTO") {
-                        seconds = (System.currentTimeMillis() - started) / 1000
-                        answer = reply
-                        speaker.say(reply)
-                        return@launch
+                    val heard = question
+                    var asked = "(sin pregunta) ¿Qué veo?"
+                    val text: String
+                    if (heard == null) {
+                        if (round > 0) break // silence ends the conversation
+                        text = describeView(null)
+                    } else {
+                        val history = Memory.recent()
+                        val reply = withContext(Dispatchers.IO) {
+                            runCatching { askGemini(apiKey, null, heard, history, timeoutMs = 12_000) }
+                                .getOrElse { askGemini(apiKey, null, heard, history) }
+                        }
+                        asked = reply.substringAfter("P:", "").substringBefore("R:").trim()
+                        val order = reply.substringAfter("R:").trim()
+                        val word = order.trimEnd('.').uppercase()
+                        if (word == "NADA") break
+                        text = when {
+                            word == "FOTO" -> describeView(heard)
+                            word.startsWith("CLIMA:") -> withContext(Dispatchers.IO) {
+                                val city = order.substringAfter(':').trim().trimEnd('.')
+                                answerWithData(apiKey, asked, runCatching { weather(city) }.getOrNull())
+                            }
+                            word.startsWith("NOTICIAS:") -> withContext(Dispatchers.IO) {
+                                val topic = order.substringAfter(':').trim().trimEnd('.')
+                                answerWithData(apiKey, asked, runCatching { news(topic) }.getOrNull())
+                            }
+                            else -> order
+                        }
                     }
+                    Memory.add(asked, text)
+                    seconds = (System.currentTimeMillis() - started) / 1000
+                    answer = text
+                    stage = "Respondiendo…"
+                    speaker.sayAndWait(text)
+                    if (!hasMic(context)) break
                 }
-                check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
-                announce("Tomando foto")
-                // The glasses cannot reuse a session: close any leftover one first.
-                if (viewModel.state.value.media.baseUrl != null) {
-                    viewModel.endMediaSession()
-                    delay(3_000)
-                }
-                // Give the glasses time to recover from the previous photo.
-                val rest = 5_000 - (System.currentTimeMillis() - sessionClosedAt)
-                if (rest > 0) delay(rest)
-                suspend fun attempt(): String = try {
-                    capture(viewModel, (context.applicationContext as BetterGlassesApp).container.glasses) { announce(it) }
-                } finally {
-                    viewModel.endMediaSession()
-                    sessionClosedAt = System.currentTimeMillis()
-                }
-                val path = try {
-                    attempt()
-                } catch (failure: Exception) {
-                    if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
-                    announce("Intento otra vez")
-                    delay(5_000)
-                    attempt()
-                }
-                announce("Analizando")
-                delay(2_000) // let Bluetooth audio settle after closing the Wi-Fi link
-                val text = withContext(Dispatchers.IO) {
-                    // Short first try: the network may still be coming back.
-                    runCatching { askGemini(apiKey, File(path), question, timeoutMs = 12_000) }
-                        .getOrElse { askGemini(apiKey, File(path), question) }
-                }
-                seconds = (System.currentTimeMillis() - started) / 1000
-                answer = text
-                stage = "Respondiendo…"
-                val quiet = 8_000 - (System.currentTimeMillis() - sessionClosedAt)
-                if (quiet > 0) delay(quiet)
-                speaker.say(text)
             } catch (cancelled: CancellationException) {
                 if (cancelled !is TimeoutCancellationException) throw cancelled
                 answer = "Las gafas tardaron demasiado. Inténtalo de nuevo."
@@ -415,16 +474,16 @@ fun LookButton() {
     }
 
     ExtendedFloatingActionButton(onClick = { if (stage == null) look() }) {
-        Text(stage ?: "¿Qué veo?")
+        Text(stage ?: "Asistente")
     }
 
     answer?.let { text ->
         AlertDialog(
-            onDismissRequest = { answer = null; speaker.stop() },
+            onDismissRequest = { answer = null; job?.cancel(); speaker.stop() },
             title = { Text("Gemini · $seconds s") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(text) } },
             confirmButton = {
-                TextButton(onClick = { answer = null; speaker.stop() }) { Text("Cerrar") }
+                TextButton(onClick = { answer = null; job?.cancel(); speaker.stop() }) { Text("Cerrar") }
             },
         )
     }
@@ -478,16 +537,75 @@ private suspend fun capture(
         ?: error("no se encontró la foto descargada.")
 }
 
+private fun fetch(address: String): String {
+    val connection = URL(address).openConnection() as HttpURLConnection
+    try {
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 10_000
+        return connection.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+        connection.disconnect()
+    }
+}
+
+private fun encode(text: String) = java.net.URLEncoder.encode(text, "UTF-8")
+
+/** Current weather and three days from Open-Meteo (free, no key). */
+private fun weather(city: String): String {
+    val place = JSONObject(
+        fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&name=${encode(city)}"),
+    ).getJSONArray("results").getJSONObject(0)
+    val report = fetch(
+        "https://api.open-meteo.com/v1/forecast?latitude=${place.getDouble("latitude")}" +
+            "&longitude=${place.getDouble("longitude")}" +
+            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code" +
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+            "&timezone=auto&forecast_days=3",
+    )
+    return "Clima en ${place.getString("name")} (códigos de clima WMO): $report"
+}
+
+/** Recent headlines from Google News (free, no key). */
+private fun news(topic: String): String {
+    val region = "hl=es-419&gl=MX&ceid=MX:es-419"
+    val address = if (topic.isBlank()) {
+        "https://news.google.com/rss?$region"
+    } else {
+        "https://news.google.com/rss/search?q=${encode(topic)}&$region"
+    }
+    val headlines = Regex("<item>.*?<title>(.*?)</title>.*?<pubDate>(.*?)</pubDate>", RegexOption.DOT_MATCHES_ALL)
+        .findAll(fetch(address))
+        .take(8)
+        .joinToString("\n") { "- ${it.groupValues[1]} (${it.groupValues[2]})" }
+    check(headlines.isNotEmpty()) { "sin titulares" }
+    return "Titulares de Google News:\n$headlines"
+}
+
+private fun now() = java.text.SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale("es", "MX"))
+    .format(java.util.Date())
+
+private fun textContent(role: String, text: String) = JSONObject()
+    .put("role", role)
+    .put("parts", JSONArray().put(JSONObject().put("text", text)))
+
+/** Second call: turns the downloaded data into a spoken answer. */
+private fun answerWithData(apiKey: String, question: String, data: String?): String {
+    if (data == null) return "No pude consultar esa información en este momento."
+    val prompt = "Hoy es ${now()}. El usuario preguntó: $question\n" +
+        "Responde en español, hablado, breve y sin formato, usando solo estos datos. " +
+        "Si no contienen la respuesta, dilo.\n$data"
+    return generate(apiKey, JSONArray().put(textContent("user", prompt)), 30_000)
+}
+
 private fun askGemini(
     apiKey: String,
     photo: File?,
     question: ByteArray? = null,
+    history: List<Pair<String, String>> = emptyList(),
     timeoutMs: Int = 60_000,
 ): String {
-    val now = java.text.SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale("es", "MX"))
-        .format(java.util.Date())
     val prompt = when {
-        photo == null -> "$VOICE_PROMPT Fecha y hora actual: $now."
+        photo == null -> "$VOICE_PROMPT\nFecha y hora actual: ${now()}."
         question == null -> PROMPT
         else -> QUESTION_PROMPT
     }
@@ -504,7 +622,17 @@ private fun askGemini(
             .put("data", Base64.encodeToString(question, Base64.NO_WRAP))
         parts.put(JSONObject().put("inline_data", audio))
     }
-    val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+    val contents = JSONArray()
+    for ((asked, answered) in history) {
+        contents.put(textContent("user", asked.ifBlank { "(pregunta por voz)" }))
+        contents.put(textContent("model", answered))
+    }
+    contents.put(JSONObject().put("role", "user").put("parts", parts))
+    return generate(apiKey, contents, timeoutMs)
+}
+
+private fun generate(apiKey: String, contents: JSONArray, timeoutMs: Int): String {
+    val body = JSONObject().put("contents", contents)
 
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
     val connection = url.openConnection() as HttpURLConnection
