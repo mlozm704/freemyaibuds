@@ -1,6 +1,20 @@
 package io.github.jzadl.betterglasses.ui.screens
 
 import android.content.Context
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.sqrt
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.ComponentActivity
@@ -54,6 +68,87 @@ private const val MODEL = "gemini-3.5-flash-lite"
 private const val PROMPT =
     "Describe en español, en máximo tres frases, lo que se ve en esta foto. " +
         "Si hay texto importante, léelo. No uses formato."
+
+private const val QUESTION_PROMPT =
+    "El audio contiene lo que el usuario pregunta o pide sobre la foto. Respóndele en español, " +
+        "breve y sin formato. Si el audio no tiene una pregunta clara, describe la foto en máximo tres frases."
+
+private fun hasMic(context: Context) =
+    context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+/**
+ * Records the spoken question from the glasses microphone and returns it as WAV,
+ * or null if nothing was heard (also the case when Android mutes a background app).
+ */
+@SuppressLint("MissingPermission")
+private suspend fun recordQuestion(context: Context): ByteArray? {
+    val audio = context.getSystemService(AudioManager::class.java)
+    var recorder: AudioRecord? = null
+    try {
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audio.availableCommunicationDevices
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                ?.let { audio.setCommunicationDevice(it) }
+        }
+        delay(800) // the Bluetooth microphone needs a moment to open
+
+        val rate = 16_000
+        val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val active = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            rate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            maxOf(minimum, rate),
+        )
+        recorder = active
+        active.startRecording()
+
+        val pcm = ByteArrayOutputStream()
+        val chunk = ShortArray(rate / 10) // 100 ms
+        var heard = false
+        var quiet = 0
+        for (step in 0 until 80) { // 8 s at most
+            val count = active.read(chunk, 0, chunk.size)
+            if (count <= 0) break
+            var sum = 0.0
+            for (i in 0 until count) {
+                val value = chunk[i].toInt()
+                sum += value.toDouble() * value
+                pcm.write(value and 0xFF)
+                pcm.write((value shr 8) and 0xFF)
+            }
+            if (sqrt(sum / count) > 600) {
+                heard = true
+                quiet = 0
+            } else {
+                quiet++
+            }
+            // Stop after 1.5 s of silence, or after 4 s if nobody spoke.
+            if ((heard && quiet >= 15) || (!heard && step >= 40)) break
+        }
+        return if (heard) wav(pcm.toByteArray(), rate) else null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        return null
+    } finally {
+        runCatching { recorder?.stop() }
+        recorder?.release()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) audio.clearCommunicationDevice()
+        audio.mode = AudioManager.MODE_NORMAL
+    }
+}
+
+private fun wav(pcm: ByteArray, rate: Int): ByteArray {
+    val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        .put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVE".toByteArray())
+        .put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
+        .putInt(rate).putInt(rate * 2).putShort(2).putShort(16)
+        .put("data".toByteArray()).putInt(pcm.size)
+    return header.array() + pcm
+}
 
 // Kept under datastore/, which the backup rules already exclude from cloud backup.
 private fun keyFile(context: Context) = File(context.filesDir, "datastore/gemini.key")
@@ -155,6 +250,14 @@ private class Speaker(context: Context) {
         if (ready) engine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "describe")
     }
 
+    suspend fun sayAndWait(text: String) {
+        var waited = 0
+        while (!ready && waited++ < 20) delay(100)
+        say(text)
+        delay(400)
+        while (engine?.isSpeaking == true) delay(100)
+    }
+
     fun stop() {
         engine?.stop()
     }
@@ -192,6 +295,11 @@ fun LookButton() {
     val speaker = remember { Speaker(context.applicationContext) }
     DisposableEffect(Unit) { onDispose { speaker.close() } }
 
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (!hasMic(context)) micPermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
     fun look() {
         val apiKey = runCatching { keyFile(context).readText().trim() }.getOrDefault("")
         if (apiKey.isEmpty()) {
@@ -203,10 +311,17 @@ fun LookButton() {
             stage = "$text…"
             speaker.say(text)
         }
-        announce("Tomando foto")
+        // Set at once so a second gesture cannot start a parallel run.
+        stage = "Te escucho…"
         scope.launch {
             try {
                 check(viewModel.state.value.connection is ConnectionState.Ready) { "conecta primero las gafas." }
+                var question: ByteArray? = null
+                if (hasMic(context)) {
+                    speaker.sayAndWait("Te escucho")
+                    question = withContext(Dispatchers.IO) { recordQuestion(context) }
+                }
+                announce("Tomando foto")
                 // The glasses cannot reuse a session: close any leftover one first.
                 if (viewModel.state.value.media.baseUrl != null) {
                     viewModel.endMediaSession()
@@ -221,8 +336,8 @@ fun LookButton() {
                 delay(1_000)
                 val text = withContext(Dispatchers.IO) {
                     // Short first try: the network may still be coming back.
-                    runCatching { askGemini(apiKey, File(path), timeoutMs = 8_000) }
-                        .getOrElse { askGemini(apiKey, File(path)) }
+                    runCatching { askGemini(apiKey, File(path), question, timeoutMs = 12_000) }
+                        .getOrElse { askGemini(apiKey, File(path), question) }
                 }
                 seconds = (System.currentTimeMillis() - started) / 1000
                 answer = text
@@ -301,14 +416,21 @@ private suspend fun capture(viewModel: MainViewModel, stage: (String) -> Unit): 
 private fun askGemini(
     apiKey: String,
     photo: File,
+    question: ByteArray? = null,
     timeoutMs: Int = 60_000,
 ): String {
     val image = JSONObject()
         .put("mime_type", "image/jpeg")
         .put("data", Base64.encodeToString(shrink(photo), Base64.NO_WRAP))
     val parts = JSONArray()
-        .put(JSONObject().put("text", PROMPT))
+        .put(JSONObject().put("text", if (question == null) PROMPT else QUESTION_PROMPT))
         .put(JSONObject().put("inline_data", image))
+    if (question != null) {
+        val audio = JSONObject()
+            .put("mime_type", "audio/wav")
+            .put("data", Base64.encodeToString(question, Base64.NO_WRAP))
+        parts.put(JSONObject().put("inline_data", audio))
+    }
     val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
 
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
