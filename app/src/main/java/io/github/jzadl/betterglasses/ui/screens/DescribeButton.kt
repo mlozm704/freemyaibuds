@@ -47,6 +47,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import io.github.jzadl.betterglasses.BetterGlassesApp
+import io.github.jzadl.betterglasses.data.device.GlassesRepository
+import io.github.jzadl.betterglasses.core.AppResult
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -323,6 +325,8 @@ fun LookButton() {
                 if (hasMic(context)) {
                     delay(700) // let the glasses finish their own gesture sound
                     question = withContext(Dispatchers.IO) { recordQuestion(context) }
+                    stage = "Preparando la cámara…"
+                    delay(2_500) // the glasses refuse photos until their microphone is released
                 }
                 announce("Tomando foto")
                 // The glasses cannot reuse a session: close any leftover one first.
@@ -334,7 +338,7 @@ fun LookButton() {
                 val rest = 5_000 - (System.currentTimeMillis() - sessionClosedAt)
                 if (rest > 0) delay(rest)
                 suspend fun attempt(): String = try {
-                    capture(viewModel) { announce(it) }
+                    capture(viewModel, (context.applicationContext as BetterGlassesApp).container.glasses) { announce(it) }
                 } finally {
                     viewModel.endMediaSession()
                     sessionClosedAt = System.currentTimeMillis()
@@ -356,6 +360,9 @@ fun LookButton() {
                 }
                 seconds = (System.currentTimeMillis() - started) / 1000
                 answer = text
+                stage = "Respondiendo…"
+                val quiet = 8_000 - (System.currentTimeMillis() - sessionClosedAt)
+                if (quiet > 0) delay(quiet)
                 speaker.say(text)
             } catch (cancelled: CancellationException) {
                 if (cancelled !is TimeoutCancellationException) throw cancelled
@@ -399,10 +406,22 @@ fun LookButton() {
 private fun short(name: String) = name.substringAfterLast('/')
 
 /** Returns the local path of a freshly taken photo. */
-private suspend fun capture(viewModel: MainViewModel, stage: (String) -> Unit): String {
+private suspend fun capture(
+    viewModel: MainViewModel,
+    glasses: GlassesRepository,
+    stage: (String) -> Unit,
+): String {
     val state = viewModel.state
-    viewModel.takePhoto()
-    withTimeout(20_000) { state.first { !it.capture.busy } }
+    // Stop here if the glasses refuse, instead of describing an older photo.
+    var taken = false
+    for (turn in 1..3) {
+        if (glasses.takePhoto() is AppResult.Success) {
+            taken = true
+            break
+        }
+        delay(2_500)
+    }
+    check(taken) { "las gafas no quisieron tomar la foto." }
     delay(2_500)
 
     stage("Conectando")
