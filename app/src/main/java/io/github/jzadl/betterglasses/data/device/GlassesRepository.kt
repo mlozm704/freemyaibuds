@@ -59,6 +59,10 @@ class GlassesRepository(
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val events: SharedFlow<String> = _events.asSharedFlow()
 
+    /** Fires when the wearer holds the touchpad (the glasses' AI assistant gesture). */
+    private val _askRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val askRequests: SharedFlow<Unit> = _askRequests.asSharedFlow()
+
     private var currentAddress: String? = null
     private var currentName: String? = null
 
@@ -66,6 +70,14 @@ class GlassesRepository(
         scope.launch {
             transport.notifications.collect { message ->
                 when (message.command) {
+                    // Observed on firmware 5.0.1: 0xFC carrying "CHAT" follows the 2 s hold.
+                    0xFC -> {
+                        if (message.type == 3 && String(message.payload, Charsets.ISO_8859_1).contains("CHAT")) {
+                            logDiagnostic("touchpad assistant gesture")
+                            _askRequests.tryEmit(Unit)
+                        }
+                    }
+
                     CommandId.VOLUME -> {
                         Payloads.parseVolume(message.payload)?.let { volume ->
                             _snapshot.update { it.copy(volume = volume, lastUpdated = System.currentTimeMillis()) }
