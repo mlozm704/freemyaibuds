@@ -1,6 +1,14 @@
 package io.github.jzadl.betterglasses.ui.screens
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.IBinder
+import android.os.PowerManager
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
@@ -326,6 +334,45 @@ private fun shrink(photo: File): ByteArray {
     return out.toByteArray()
 }
 
+/**
+ * Keeps the assistant allowed to use the microphone while the app is in the background
+ * or the phone is locked. Android only lets it start while the app is on screen.
+ */
+class AssistantService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel("assistant", "Asistente de voz", NotificationManager.IMPORTANCE_LOW),
+            )
+            val notification = Notification.Builder(this, "assistant")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Asistente de las gafas activo")
+                .setContentText("Mantén el panel táctil para hablar")
+                .setOngoing(true)
+                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(4201, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(4201, notification)
+            }
+        } catch (failure: Exception) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    // Closing the app from the recent apps list ends the assistant.
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+    }
+}
+
+private fun startAssistantService(context: Context) {
+    runCatching { context.startForegroundService(Intent(context, AssistantService::class.java)) }
+}
+
 /** One tap: take a photo, download it, close the glasses Wi-Fi, describe it aloud. */
 @Composable
 fun LookButton() {
@@ -341,9 +388,15 @@ fun LookButton() {
     var sessionClosedAt by remember { mutableStateOf(0L) }
     var job by remember { mutableStateOf<Job?>(null) }
 
-    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) startAssistantService(context.applicationContext)
+    }
     LaunchedEffect(Unit) {
-        if (!hasMic(context)) micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        if (hasMic(context)) {
+            startAssistantService(context.applicationContext)
+        } else {
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     fun look() {
@@ -398,8 +451,11 @@ fun LookButton() {
 
         // Set at once so a second gesture cannot start a parallel run.
         stage = "Te escucho…"
+        val wakeLock = context.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "betterglasses:assistant")
         job = scope.launch {
             try {
+                wakeLock.acquire(10 * 60_000L)
                 // A conversation: after each answer it listens again until there is silence.
                 for (round in 0 until 8) {
                     var started = System.currentTimeMillis()
@@ -463,6 +519,7 @@ fun LookButton() {
                 speaker.say(answer.orEmpty())
             } finally {
                 stage = null
+                if (wakeLock.isHeld) wakeLock.release()
             }
         }
     }
