@@ -74,7 +74,7 @@ private const val PROMPT =
 
 private const val QUESTION_PROMPT =
     "El audio contiene lo que el usuario pregunta o pide sobre la foto. Respóndele en español, " +
-        "breve y sin formato. Si el audio no tiene una pregunta clara, describe la foto en máximo tres frases."
+        "breve y sin formato. La foto ya está tomada: si solo pidió tomarla, descríbela. Si el audio no tiene una pregunta clara, describe la foto en máximo tres frases."
 
 private const val VOICE_PROMPT =
     "Eres el asistente de voz personal de unas gafas con cámara. Ayudas a resolver dudas y a hacer tareas " +
@@ -85,7 +85,7 @@ private const val VOICE_PROMPT =
         "P: lo que dijo el usuario, escrito\n" +
         "R: tu respuesta\n" +
         "Después de R: usa solo una de estas órdenes cuando haga falta, sin nada más:\n" +
-        "FOTO si necesitas ver lo que tiene enfrente.\n" +
+        "FOTO si necesitas ver lo que tiene enfrente, o si pide tomar una foto.\n" +
         "CLIMA: ciudad, si pregunta por el clima (si no dice ciudad, Ciudad de México).\n" +
         "NOTICIAS: tema, si pide noticias, resultados o algo reciente (tema vacío para las principales).\n" +
         "NADA si no hay una petición clara, o si se despide o dice que es todo."
@@ -427,8 +427,15 @@ fun LookButton() {
                                 .getOrElse { askGemini(apiKey, null, heard, history) }
                         }
                         asked = reply.substringAfter("P:", "").substringBefore("R:").trim()
-                        val order = reply.substringAfter("R:").trim()
-                        val word = order.trimEnd('.').uppercase()
+                        // The model sometimes drops "R:" or decorates the order.
+                        val order = if ("R:" in reply) {
+                            reply.substringAfter("R:").trim()
+                        } else {
+                            reply.lines().filterNot { it.trim().startsWith("P:") }.joinToString("\n").trim()
+                        }
+                        var word = order.uppercase().trim { !it.isLetter() }
+                        // A very short reply that mentions the photo is the camera order.
+                        if (order.length <= 25 && "FOTO" in word) word = "FOTO"
                         if (word == "NADA") break
                         text = when {
                             word == "FOTO" -> describeView(heard)
@@ -625,7 +632,7 @@ private fun askGemini(
     val contents = JSONArray()
     for ((asked, answered) in history) {
         contents.put(textContent("user", asked.ifBlank { "(pregunta por voz)" }))
-        contents.put(textContent("model", answered))
+        contents.put(textContent("model", if (photo == null) "P: $asked\nR: $answered" else answered))
     }
     contents.put(JSONObject().put("role", "user").put("parts", parts))
     return generate(apiKey, contents, timeoutMs)
