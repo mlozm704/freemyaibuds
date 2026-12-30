@@ -81,14 +81,15 @@ private const val VOICE_PROMPT =
         "(explicar, calcular, traducir, redactar, planear). Habla en español de México, natural y sin formato. " +
         "Sé breve (una a tres frases) salvo que pidan más detalle. Usa la conversación anterior para entender " +
         "a qué se refiere. El último audio es lo que el usuario acaba de decir. " +
-        "Contesta SIEMPRE en este formato:\n" +
-        "P: lo que dijo el usuario, escrito\n" +
-        "R: tu respuesta\n" +
-        "Después de R: usa solo una de estas órdenes cuando haga falta, sin nada más:\n" +
-        "FOTO si necesitas ver lo que tiene enfrente, o si pide tomar una foto.\n" +
-        "CLIMA: ciudad, si pregunta por el clima (si no dice ciudad, Ciudad de México).\n" +
-        "NOTICIAS: tema, si pide noticias, resultados o algo reciente (tema vacío para las principales).\n" +
-        "NADA si no hay una petición clara, o si se despide o dice que es todo."
+        "Sí tienes acceso a datos en vivo: la app los consulta cuando eliges la acción correcta, " +
+        "así que nunca digas que no tienes internet.\n" +
+        "Devuelve en 'pregunta' lo que dijo el usuario y en 'accion' una de estas:\n" +
+        "foto: pide tomar una foto, o hace falta ver lo que tiene enfrente.\n" +
+        "clima: pregunta por temperatura, clima, lluvia o pronóstico. En 'texto' pon solo la ciudad " +
+        "(si no dice cuál, Ciudad de México).\n" +
+        "noticias: pide noticias, resultados o algo reciente. En 'texto' pon solo el tema (vacío para las principales).\n" +
+        "terminar: no hay una petición clara, se despide o dice que es todo.\n" +
+        "responder: todo lo demás. En 'texto' pon tu respuesta."
 
 /** The last exchanges, so follow-up questions make sense. Kept in memory only. */
 private object Memory {
@@ -426,28 +427,24 @@ fun LookButton() {
                             runCatching { askGemini(apiKey, null, heard, history, timeoutMs = 12_000) }
                                 .getOrElse { askGemini(apiKey, null, heard, history) }
                         }
-                        asked = reply.substringAfter("P:", "").substringBefore("R:").trim()
-                        // The model sometimes drops "R:" or decorates the order.
-                        val order = if ("R:" in reply) {
-                            reply.substringAfter("R:").trim()
-                        } else {
-                            reply.lines().filterNot { it.trim().startsWith("P:") }.joinToString("\n").trim()
+                        val decision = JSONObject(reply)
+                        asked = decision.optString("pregunta").trim()
+                        val detail = decision.optString("texto").trim()
+                        var action = decision.optString("accion")
+                        // An explicit request for a photo always uses the camera.
+                        if (Regex("(toma|saca)\\w* .*foto", RegexOption.IGNORE_CASE).containsMatchIn(asked)) {
+                            action = "foto"
                         }
-                        var word = order.uppercase().trim { !it.isLetter() }
-                        // A very short reply that mentions the photo is the camera order.
-                        if (order.length <= 25 && "FOTO" in word) word = "FOTO"
-                        if (word == "NADA") break
-                        text = when {
-                            word == "FOTO" -> describeView(heard)
-                            word.startsWith("CLIMA:") -> withContext(Dispatchers.IO) {
-                                val city = order.substringAfter(':').trim().trimEnd('.')
-                                answerWithData(apiKey, asked, runCatching { weather(city) }.getOrNull())
+                        if (action == "terminar") break
+                        text = when (action) {
+                            "foto" -> describeView(heard)
+                            "clima" -> withContext(Dispatchers.IO) {
+                                lookUp(apiKey, asked, "el clima") { weather(detail) }
                             }
-                            word.startsWith("NOTICIAS:") -> withContext(Dispatchers.IO) {
-                                val topic = order.substringAfter(':').trim().trimEnd('.')
-                                answerWithData(apiKey, asked, runCatching { news(topic) }.getOrNull())
+                            "noticias" -> withContext(Dispatchers.IO) {
+                                lookUp(apiKey, asked, "las noticias") { news(detail) }
                             }
-                            else -> order
+                            else -> detail.ifEmpty { "No entendí, ¿puedes repetirlo?" }
                         }
                     }
                     Memory.add(asked, text)
@@ -559,9 +556,20 @@ private fun encode(text: String) = java.net.URLEncoder.encode(text, "UTF-8")
 
 /** Current weather and three days from Open-Meteo (free, no key). */
 private fun weather(city: String): String {
-    val place = JSONObject(
-        fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&name=${encode(city)}"),
-    ).getJSONArray("results").getJSONObject(0)
+    val found = if (city.isBlank()) {
+        null
+    } else {
+        JSONObject(
+            fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&name=${encode(city)}"),
+        ).optJSONArray("results")?.optJSONObject(0)
+    }
+    val isMexicoCity = city.isBlank() || city.contains("CDMX", true) || city.contains("de México", true)
+    val place = found
+        ?: if (isMexicoCity) {
+            JSONObject().put("name", "Ciudad de México").put("latitude", 19.4326).put("longitude", -99.1332)
+        } else {
+            error("no encontré la ciudad $city")
+        }
     val report = fetch(
         "https://api.open-meteo.com/v1/forecast?latitude=${place.getDouble("latitude")}" +
             "&longitude=${place.getDouble("longitude")}" +
@@ -595,13 +603,33 @@ private fun textContent(role: String, text: String) = JSONObject()
     .put("role", role)
     .put("parts", JSONArray().put(JSONObject().put("text", text)))
 
-/** Second call: turns the downloaded data into a spoken answer. */
-private fun answerWithData(apiKey: String, question: String, data: String?): String {
-    if (data == null) return "No pude consultar esa información en este momento."
+/** Fetches live data and has Gemini turn it into a spoken answer. */
+private fun lookUp(apiKey: String, question: String, what: String, fetchData: () -> String): String {
+    val data = try {
+        fetchData()
+    } catch (failure: Exception) {
+        return "No pude consultar $what: ${failure.message}"
+    }
     val prompt = "Hoy es ${now()}. El usuario preguntó: $question\n" +
         "Responde en español, hablado, breve y sin formato, usando solo estos datos. " +
         "Si no contienen la respuesta, dilo.\n$data"
     return generate(apiKey, JSONArray().put(textContent("user", prompt)), 30_000)
+}
+
+/** Makes the voice call answer as {pregunta, accion, texto}, so orders cannot be misread. */
+private fun decisionFormat(): JSONObject {
+    fun string() = JSONObject().put("type", "STRING")
+    val actions = JSONArray(listOf("responder", "foto", "clima", "noticias", "terminar"))
+    val properties = JSONObject()
+        .put("pregunta", string())
+        .put("accion", string().put("enum", actions))
+        .put("texto", string())
+    val schema = JSONObject()
+        .put("type", "OBJECT")
+        .put("properties", properties)
+        .put("required", JSONArray(listOf("pregunta", "accion", "texto")))
+        .put("propertyOrdering", JSONArray(listOf("pregunta", "accion", "texto")))
+    return JSONObject().put("responseMimeType", "application/json").put("responseSchema", schema)
 }
 
 private fun askGemini(
@@ -632,14 +660,25 @@ private fun askGemini(
     val contents = JSONArray()
     for ((asked, answered) in history) {
         contents.put(textContent("user", asked.ifBlank { "(pregunta por voz)" }))
-        contents.put(textContent("model", if (photo == null) "P: $asked\nR: $answered" else answered))
+        val earlier = if (photo == null) {
+            JSONObject().put("pregunta", asked).put("accion", "responder").put("texto", answered).toString()
+        } else {
+            answered
+        }
+        contents.put(textContent("model", earlier))
     }
     contents.put(JSONObject().put("role", "user").put("parts", parts))
-    return generate(apiKey, contents, timeoutMs)
+    return generate(apiKey, contents, timeoutMs, if (photo == null) decisionFormat() else null)
 }
 
-private fun generate(apiKey: String, contents: JSONArray, timeoutMs: Int): String {
+private fun generate(
+    apiKey: String,
+    contents: JSONArray,
+    timeoutMs: Int,
+    format: JSONObject? = null,
+): String {
     val body = JSONObject().put("contents", contents)
+    if (format != null) body.put("generationConfig", format)
 
     val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent")
     val connection = url.openConnection() as HttpURLConnection
