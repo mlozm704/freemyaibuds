@@ -9,6 +9,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -91,7 +92,14 @@ private suspend fun recordQuestion(context: Context): ByteArray? {
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
                 ?.let { audio.setCommunicationDevice(it) }
         }
-        delay(800) // the Bluetooth microphone needs a moment to open
+        delay(1_200) // the Bluetooth microphone needs a moment to open
+        // Beep on the same channel as the microphone, so nothing has to switch before speaking.
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 100)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 300)
+            delay(450)
+            tone.release()
+        }
 
         val rate = 16_000
         val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -253,23 +261,6 @@ private class Speaker(context: Context) {
         engine?.speak(text, TextToSpeech.QUEUE_ADD, null, "describe")
     }
 
-    /** Speaks after whatever is playing, without cutting it off. */
-    fun add(text: String) {
-        if (ready) engine?.speak(text, TextToSpeech.QUEUE_ADD, null, "extra")
-    }
-
-    suspend fun sayAndWait(text: String) {
-        var waited = 0
-        while (!ready && waited++ < 20) delay(100)
-        say(text)
-        // Speech can start late over Bluetooth: wait for it to begin, then to finish.
-        var starting = 0
-        while (engine?.isSpeaking != true && starting++ < 30) delay(100)
-        var talking = 0
-        while (engine?.isSpeaking == true && talking++ < 80) delay(100)
-        delay(400)
-    }
-
     fun stop() {
         engine?.stop()
     }
@@ -322,7 +313,6 @@ fun LookButton() {
         val started = System.currentTimeMillis()
         fun announce(text: String) {
             stage = "$text…"
-            speaker.say(text)
         }
         // Set at once so a second gesture cannot start a parallel run.
         stage = "Te escucho…"
@@ -332,9 +322,7 @@ fun LookButton() {
                 var question: ByteArray? = null
                 if (hasMic(context)) {
                     delay(700) // let the glasses finish their own gesture sound
-                    speaker.sayAndWait("Te escucho")
                     question = withContext(Dispatchers.IO) { recordQuestion(context) }
-                    delay(1_000) // Bluetooth is switching back from microphone to speaker
                 }
                 announce("Tomando foto")
                 // The glasses cannot reuse a session: close any leftover one first.
@@ -360,7 +348,7 @@ fun LookButton() {
                     attempt()
                 }
                 announce("Analizando")
-                delay(1_000)
+                delay(2_000) // let Bluetooth audio settle after closing the Wi-Fi link
                 val text = withContext(Dispatchers.IO) {
                     // Short first try: the network may still be coming back.
                     runCatching { askGemini(apiKey, File(path), question, timeoutMs = 12_000) }
@@ -388,8 +376,6 @@ fun LookButton() {
         app.container.glasses.askRequests.collect {
             if (stage == null) {
                 look()
-            } else if (stage?.startsWith("Te escucho") != true) {
-                speaker.add("Espera, sigo trabajando")
             }
         }
     }
