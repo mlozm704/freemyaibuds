@@ -97,7 +97,8 @@ private const val VOICE_PROMPT =
         "foto: pregunta qué ve, pide describir o leer algo, o hace falta ver lo que tiene enfrente.\n" +
         "capturar: solo pide tomar o sacar una foto, sin pedir que la describas.\n" +
         "clima: pregunta por temperatura, clima, lluvia o pronóstico. En 'texto' pon solo la ciudad " +
-        "(si no dice cuál, Ciudad de México), seguida de coma y el estado si lo sabes.\n" +
+        "seguida de coma y el estado si lo sabes. Si no dice ciudad o dice 'aquí', deja 'texto' vacío.\n" +
+        "resumen: pide el resumen del día, o saluda con buenos días.\n" +
         "noticias: pide noticias, resultados o algo reciente. En 'texto' pon solo el tema (vacío para las principales).\n" +
         "musica: controlar la música. En 'texto' pon reproducir, pausar, siguiente o anterior.\n" +
         "volumen: cambiar el volumen. En 'texto' pon subir o bajar.\n" +
@@ -375,7 +376,9 @@ class AssistantService : Service() {
                 .setOngoing(true)
                 .build()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                startForeground(4201, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (Tools.hasLocation(this)) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                startForeground(4201, notification, types)
             } else {
                 startForeground(4201, notification)
             }
@@ -418,6 +421,7 @@ fun LookButton() {
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
         ).filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (hasMic(context)) startAssistantService(context.applicationContext)
         if (missing.isNotEmpty()) permissions.launch(missing.toTypedArray())
@@ -539,8 +543,25 @@ fun LookButton() {
                                 }
                                 if (taken) "Foto tomada." else "Las gafas no quisieron tomar la foto."
                             }
-                            "clima" -> withContext(Dispatchers.IO) {
-                                lookUp(apiKey, asked, "el clima") { weather(detail) }
+                            "clima" -> {
+                                val here = if (detail.isBlank()) Tools.locate(context.applicationContext) else null
+                                val notice = if (detail.isNotBlank() || here != null) {
+                                    ""
+                                } else {
+                                    "No pude saber dónde estás; revisa el permiso y la ubicación del teléfono. " +
+                                        "Te doy el de Ciudad de México. "
+                                }
+                                notice + withContext(Dispatchers.IO) {
+                                    lookUp(apiKey, asked, "el clima") { weather(detail, here) }
+                                }
+                            }
+                            "resumen" -> {
+                                val app = context.applicationContext
+                                val here = Tools.locate(app)
+                                val glassesBattery = viewModel.state.value.snapshot.batteryPercent
+                                withContext(Dispatchers.IO) {
+                                    lookUp(apiKey, asked, "el resumen") { summary(app, here, glassesBattery) }
+                                }
                             }
                             "noticias" -> withContext(Dispatchers.IO) {
                                 lookUp(apiKey, asked, "las noticias") { news(detail) }
@@ -669,8 +690,17 @@ private fun fetch(address: String): String {
 
 private fun encode(text: String) = java.net.URLEncoder.encode(text, "UTF-8")
 
+/** Everything for the daily briefing; a part that fails does not stop the rest. */
+private fun summary(context: Context, here: Place?, glassesBattery: Int?): String {
+    fun tool(action: String) = Tools.run(context, action, "", 0, "", glassesBattery)?.text.orEmpty()
+    val climate = runCatching { weather("", here) }.getOrDefault("No disponible.")
+    val headlines = runCatching { news("") }.getOrDefault("No disponibles.")
+    return "Haz un resumen del día, de máximo ocho frases: saludo y hora, clima de hoy, tres noticias, " +
+        "notas pendientes y batería.\n$climate\n$headlines\n${tool("leer_notas")}\n${tool("bateria")}"
+}
+
 /** Current weather and three days from Open-Meteo (free, no key). */
-private fun weather(city: String): String {
+private fun weather(city: String, here: Place? = null): String {
     val town = city.substringBefore(',').trim()
     val state = city.substringAfter(',', "").trim()
     val found = if (town.isBlank()) {
@@ -686,7 +716,12 @@ private fun weather(city: String): String {
             ?: places.firstOrNull()
     }
     val isMexicoCity = city.isBlank() || city.contains("CDMX", true) || city.contains("de México", true)
-    val place = found
+    val current = if (town.isBlank() && here != null) {
+        JSONObject().put("name", here.name).put("latitude", here.latitude).put("longitude", here.longitude)
+    } else {
+        null
+    }
+    val place = current ?: found
         ?: if (isMexicoCity) {
             JSONObject().put("name", "Ciudad de México").put("latitude", 19.4326).put("longitude", -99.1332)
         } else {
@@ -743,7 +778,7 @@ private fun decisionFormat(): JSONObject {
     fun string() = JSONObject().put("type", "STRING")
     val actions = JSONArray(
         listOf(
-            "responder", "foto", "capturar", "clima", "noticias", "terminar", "musica", "volumen", "temporizador",
+            "responder", "foto", "capturar", "resumen", "clima", "noticias", "terminar", "musica", "volumen", "temporizador",
             "cancelar_temporizador", "nota", "leer_notas", "borrar_notas", "llamar", "confirmar", "bateria",
         ),
     )

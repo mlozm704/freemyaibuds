@@ -3,11 +3,16 @@ package io.github.jzadl.betterglasses.ui.screens
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Bundle
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.ContactsContract
 import android.speech.tts.TextToSpeech
@@ -21,9 +26,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /** What to say after an action, and whether the conversation should stop there. */
 class ToolResult(val text: String, val endConversation: Boolean = false)
+
+/** Where the phone is, rounded to about a kilometre. */
+class Place(val name: String, val latitude: Double, val longitude: Double)
 
 /** Voice actions on the phone: music, volume, timers, notes, calls and battery. */
 object Tools {
@@ -271,6 +283,48 @@ object Tools {
         }
         val ending = contact.number.filter { it.isDigit() }.takeLast(4).toList().joinToString(" ")
         return ToolResult("¿Llamo a ${contact.name}, número que termina en $ending?")
+    }
+
+    fun hasLocation(context: Context) =
+        context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    /** The current position, or null without permission or with location turned off. */
+    @Suppress("DEPRECATION", "MissingPermission")
+    suspend fun locate(context: Context): Place? {
+        if (!hasLocation(context)) return null
+        val manager = context.getSystemService(LocationManager::class.java)
+        return try {
+            val providers = manager.getProviders(true)
+            val last = providers.mapNotNull { manager.getLastKnownLocation(it) }.maxByOrNull { it.time }
+            val recent = last != null && System.currentTimeMillis() - last.time < 10 * 60_000
+            val provider = providers.firstOrNull { it == LocationManager.NETWORK_PROVIDER }
+                ?: providers.firstOrNull { it != LocationManager.PASSIVE_PROVIDER }
+            val fresh = if (recent || provider == null) null else withTimeoutOrNull(8_000) {
+                suspendCancellableCoroutine<Location> { waiting ->
+                    val listener = object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            if (waiting.isActive) waiting.resume(location)
+                        }
+                        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                        override fun onProviderEnabled(provider: String) {}
+                        override fun onProviderDisabled(provider: String) {}
+                    }
+                    manager.requestSingleUpdate(provider, listener, Looper.getMainLooper())
+                    waiting.invokeOnCancellation { manager.removeUpdates(listener) }
+                }
+            }
+            val position = fresh ?: last ?: return null
+            val latitude = Math.round(position.latitude * 100) / 100.0
+            val longitude = Math.round(position.longitude * 100) / 100.0
+            val town = withContext(Dispatchers.IO) {
+                runCatching {
+                    Geocoder(context, Locale("es", "MX")).getFromLocation(latitude, longitude, 1)?.firstOrNull()?.locality
+                }.getOrNull()
+            }
+            Place(town ?: "tu ubicación", latitude, longitude)
+        } catch (failure: SecurityException) {
+            null
+        }
     }
 
     private fun battery(context: Context, glasses: Int?): ToolResult {
