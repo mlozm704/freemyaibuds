@@ -17,6 +17,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -89,12 +90,14 @@ private const val VOICE_PROMPT =
         "(explicar, calcular, traducir, redactar, planear). Habla en español de México, natural y sin formato. " +
         "Sé breve (una a tres frases) salvo que pidan más detalle. Usa la conversación anterior para entender " +
         "a qué se refiere. El último audio es lo que el usuario acaba de decir. " +
+        "Vive en México: pon mucha atención a los nombres de personas y de poblaciones mexicanas. " +
         "Sí tienes acceso a datos en vivo: la app los consulta cuando eliges la acción correcta, " +
         "así que nunca digas que no tienes internet.\n" +
         "Devuelve en 'pregunta' lo que dijo el usuario y en 'accion' una de estas:\n" +
-        "foto: pide tomar una foto, o hace falta ver lo que tiene enfrente.\n" +
+        "foto: pregunta qué ve, pide describir o leer algo, o hace falta ver lo que tiene enfrente.\n" +
+        "capturar: solo pide tomar o sacar una foto, sin pedir que la describas.\n" +
         "clima: pregunta por temperatura, clima, lluvia o pronóstico. En 'texto' pon solo la ciudad " +
-        "(si no dice cuál, Ciudad de México).\n" +
+        "(si no dice cuál, Ciudad de México), seguida de coma y el estado si lo sabes.\n" +
         "noticias: pide noticias, resultados o algo reciente. En 'texto' pon solo el tema (vacío para las principales).\n" +
         "musica: controlar la música. En 'texto' pon reproducir, pausar, siguiente o anterior.\n" +
         "volumen: cambiar el volumen. En 'texto' pon subir o bajar.\n" +
@@ -161,6 +164,12 @@ private suspend fun recordQuestion(context: Context): ByteArray? {
         )
         recorder = active
         active.startRecording()
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 200)
+            delay(250)
+            tone.release()
+        }
 
         val pcm = ByteArrayOutputStream()
         val chunk = ShortArray(rate / 10) // 100 ms
@@ -506,11 +515,30 @@ fun LookButton() {
                         var action = decision.optString("accion")
                         // An explicit request for a photo always uses the camera.
                         if (Regex("(toma|saca)\\w* .*foto", RegexOption.IGNORE_CASE).containsMatchIn(asked)) {
-                            action = "foto"
+                            val wantsDescription =
+                                Regex("dime|describe|descríbe|qué|que veo|lee", RegexOption.IGNORE_CASE)
+                                    .containsMatchIn(asked)
+                            action = if (wantsDescription) "foto" else "capturar"
                         }
                         if (action == "terminar") break
                         text = when (action) {
                             "foto" -> describeView(heard)
+                            "capturar" -> {
+                                check(viewModel.state.value.connection is ConnectionState.Ready) {
+                                    "conecta primero las gafas."
+                                }
+                                announce("Tomando foto")
+                                val glasses = (context.applicationContext as BetterGlassesApp).container.glasses
+                                var taken = false
+                                for (turn in 1..3) {
+                                    if (glasses.takePhoto() is AppResult.Success) {
+                                        taken = true
+                                        break
+                                    }
+                                    delay(2_500)
+                                }
+                                if (taken) "Foto tomada." else "Las gafas no quisieron tomar la foto."
+                            }
                             "clima" -> withContext(Dispatchers.IO) {
                                 lookUp(apiKey, asked, "el clima") { weather(detail) }
                             }
@@ -643,12 +671,19 @@ private fun encode(text: String) = java.net.URLEncoder.encode(text, "UTF-8")
 
 /** Current weather and three days from Open-Meteo (free, no key). */
 private fun weather(city: String): String {
-    val found = if (city.isBlank()) {
+    val town = city.substringBefore(',').trim()
+    val state = city.substringAfter(',', "").trim()
+    val found = if (town.isBlank()) {
         null
     } else {
-        JSONObject(
-            fetch("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&name=${encode(city)}"),
-        ).optJSONArray("results")?.optJSONObject(0)
+        val results = JSONObject(
+            fetch("https://geocoding-api.open-meteo.com/v1/search?count=10&language=es&name=${encode(town)}"),
+        ).optJSONArray("results")
+        val places = (0 until (results?.length() ?: 0)).map { results!!.getJSONObject(it) }
+        val mexican = places.filter { it.optString("country_code") == "MX" }
+        mexican.firstOrNull { state.isNotEmpty() && it.optString("admin1").contains(state, true) }
+            ?: mexican.firstOrNull()
+            ?: places.firstOrNull()
     }
     val isMexicoCity = city.isBlank() || city.contains("CDMX", true) || city.contains("de México", true)
     val place = found
@@ -664,7 +699,7 @@ private fun weather(city: String): String {
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
             "&timezone=auto&forecast_days=3",
     )
-    return "Clima en ${place.getString("name")} (códigos de clima WMO): $report"
+    return "Clima en ${place.getString("name")}, ${place.optString("admin1")} (códigos de clima WMO): $report"
 }
 
 /** Recent headlines from Google News (free, no key). */
@@ -708,7 +743,7 @@ private fun decisionFormat(): JSONObject {
     fun string() = JSONObject().put("type", "STRING")
     val actions = JSONArray(
         listOf(
-            "responder", "foto", "clima", "noticias", "terminar", "musica", "volumen", "temporizador",
+            "responder", "foto", "capturar", "clima", "noticias", "terminar", "musica", "volumen", "temporizador",
             "cancelar_temporizador", "nota", "leer_notas", "borrar_notas", "llamar", "confirmar", "bateria",
         ),
     )

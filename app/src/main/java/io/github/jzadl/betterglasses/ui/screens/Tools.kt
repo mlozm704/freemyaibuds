@@ -201,20 +201,61 @@ object Tools {
         return found
     }
 
+    /** Words of a name written the way they sound in Spanish, without accents or emojis. */
+    private fun nameWords(text: String): List<String> = plain(text)
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.isNotEmpty() }
+        .map { word ->
+            word.replace("ch", "#").replace("h", "").replace("#", "ch")
+                .replace("v", "b").replace("z", "s").replace("ce", "se").replace("ci", "si")
+                .replace("qu", "k").replace(Regex("c(?!h)"), "k")
+                .replace("ge", "je").replace("gi", "ji").replace("ll", "y").replace(Regex("y$"), "i")
+                .replace(Regex("(.)\\1+"), "$1")
+        }
+
+    /** Number of letters to change to turn one word into the other. */
+    private fun distance(a: String, b: String): Int {
+        var previous = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val current = IntArray(b.length + 1)
+            current[0] = i
+            for (j in 1..b.length) {
+                val change = if (a[i - 1] == b[j - 1]) 0 else 1
+                current[j] = minOf(current[j - 1] + 1, previous[j] + 1, previous[j - 1] + change)
+            }
+            previous = current
+        }
+        return previous[b.length]
+    }
+
+    /** Exact name first, then names containing every word, then names that sound similar. */
+    private fun bestMatches(all: List<Contact>, wanted: List<String>): List<Contact> {
+        val named = all.map { it to nameWords(it.name) }
+        val exact = named.filter { it.second == wanted }
+        if (exact.isNotEmpty()) return exact.map { it.first }
+        val containing = named.filter { it.second.containsAll(wanted) }
+        if (containing.isNotEmpty()) return containing.map { it.first }
+        val scored = named.filter { it.second.isNotEmpty() }.map { (contact, words) ->
+            val score = wanted.map { asked ->
+                words.minOf { distance(asked, it).toDouble() / maxOf(asked.length, it.length) }
+            }.average()
+            contact to score
+        }
+        val best = scored.minOfOrNull { it.second } ?: return emptyList()
+        if (best > 0.34) return emptyList()
+        return scored.filter { it.second <= best + 0.05 }.map { it.first }
+    }
+
     private fun prepareCall(context: Context, who: String): ToolResult {
         val needed = listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE)
         if (needed.any { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
             return ToolResult("Falta el permiso de contactos o de llamadas. Abre la app y acéptalo.")
         }
-        val wanted = plain(who)
+        val wanted = nameWords(who).filterNot { it in setOf("a", "al", "mi", "el", "la", "contacto") }
         if (wanted.isEmpty()) return ToolResult("¿A quién quieres llamar?")
-        val all = contacts(context)
-        // Exact name first, then names that start with it, then whole-word matches.
-        val matches = all.filter { plain(it.name) == wanted }
-            .ifEmpty { all.filter { plain(it.name).startsWith("$wanted ") } }
-            .ifEmpty { all.filter { " ${plain(it.name)} ".contains(" $wanted ") } }
+        val matches = bestMatches(contacts(context), wanted)
         val names = matches.map { it.name }.distinct()
-        if (names.isEmpty()) return ToolResult("No encontré a $who en tus contactos.")
+        if (names.isEmpty()) return ToolResult("Entendí $who, pero no está en tus contactos. Repite el nombre.")
         if (names.size > 1) {
             return ToolResult("Hay varios: ${names.take(4).joinToString(", ")}. ¿A cuál llamo? Di el nombre completo.")
         }
