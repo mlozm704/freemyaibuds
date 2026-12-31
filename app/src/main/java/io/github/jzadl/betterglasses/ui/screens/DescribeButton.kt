@@ -96,6 +96,19 @@ private const val VOICE_PROMPT =
         "clima: pregunta por temperatura, clima, lluvia o pronóstico. En 'texto' pon solo la ciudad " +
         "(si no dice cuál, Ciudad de México).\n" +
         "noticias: pide noticias, resultados o algo reciente. En 'texto' pon solo el tema (vacío para las principales).\n" +
+        "musica: controlar la música. En 'texto' pon reproducir, pausar, siguiente o anterior.\n" +
+        "volumen: cambiar el volumen. En 'texto' pon subir o bajar.\n" +
+        "temporizador: poner un temporizador, alarma o recordatorio. En 'segundos' pon cuánto falta " +
+        "(calcúlalo si dice una hora) y en 'texto' qué recordar, o vacío.\n" +
+        "cancelar_temporizador: cancelar temporizadores o recordatorios.\n" +
+        "nota: anotar algo o agregar a una lista. En 'texto' pon lo que hay que anotar.\n" +
+        "leer_notas: leer sus notas o listas.\n" +
+        "borrar_notas: borrar sus notas.\n" +
+        "llamar: llamar a un contacto. En 'texto' pon solo el nombre del contacto.\n" +
+        "confirmar: contesta sí o no a una pregunta de confirmación que acabas de hacer.\n" +
+        "bateria: pregunta cuánta batería queda.\n" +
+        "Nunca digas que hiciste algo del teléfono sin elegir su acción. No puedes enviar mensajes ni " +
+        "correos, ni buscar una canción específica; si lo piden, dilo.\n" +
         "terminar: no hay una petición clara, se despide o dice que es todo.\n" +
         "responder: todo lo demás. En 'texto' pon tu respuesta."
 
@@ -388,15 +401,17 @@ fun LookButton() {
     var sessionClosedAt by remember { mutableStateOf(0L) }
     var job by remember { mutableStateOf<Job?>(null) }
 
-    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startAssistantService(context.applicationContext)
+    val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        if (hasMic(context)) startAssistantService(context.applicationContext)
     }
     LaunchedEffect(Unit) {
-        if (hasMic(context)) {
-            startAssistantService(context.applicationContext)
-        } else {
-            micPermission.launch(Manifest.permission.RECORD_AUDIO)
-        }
+        val missing = listOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.CALL_PHONE,
+        ).filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (hasMic(context)) startAssistantService(context.applicationContext)
+        if (missing.isNotEmpty()) permissions.launch(missing.toTypedArray())
     }
 
     fun look() {
@@ -456,6 +471,7 @@ fun LookButton() {
         job = scope.launch {
             try {
                 wakeLock.acquire(10 * 60_000L)
+                Tools.reset()
                 // A conversation: after each answer it listens again until there is silence.
                 for (round in 0 until 8) {
                     var started = System.currentTimeMillis()
@@ -474,6 +490,7 @@ fun LookButton() {
                     val heard = question
                     var asked = "(sin pregunta) ¿Qué veo?"
                     val text: String
+                    var stop = false
                     if (heard == null) {
                         if (round > 0) break // silence ends the conversation
                         text = describeView(null)
@@ -500,7 +517,20 @@ fun LookButton() {
                             "noticias" -> withContext(Dispatchers.IO) {
                                 lookUp(apiKey, asked, "las noticias") { news(detail) }
                             }
-                            else -> detail.ifEmpty { "No entendí, ¿puedes repetirlo?" }
+                            else -> {
+                                val result = withContext(Dispatchers.IO) {
+                                    Tools.run(
+                                        context.applicationContext,
+                                        action,
+                                        detail,
+                                        decision.optInt("segundos"),
+                                        asked,
+                                        viewModel.state.value.snapshot.batteryPercent,
+                                    )
+                                }
+                                stop = result?.endConversation == true
+                                result?.text ?: detail.ifEmpty { "No entendí, ¿puedes repetirlo?" }
+                            }
                         }
                     }
                     Memory.add(asked, text)
@@ -508,7 +538,7 @@ fun LookButton() {
                     answer = text
                     stage = "Respondiendo…"
                     speaker.sayAndWait(text)
-                    if (!hasMic(context)) break
+                    if (stop || !hasMic(context)) break
                 }
             } catch (cancelled: CancellationException) {
                 if (cancelled !is TimeoutCancellationException) throw cancelled
@@ -676,16 +706,22 @@ private fun lookUp(apiKey: String, question: String, what: String, fetchData: ()
 /** Makes the voice call answer as {pregunta, accion, texto}, so orders cannot be misread. */
 private fun decisionFormat(): JSONObject {
     fun string() = JSONObject().put("type", "STRING")
-    val actions = JSONArray(listOf("responder", "foto", "clima", "noticias", "terminar"))
+    val actions = JSONArray(
+        listOf(
+            "responder", "foto", "clima", "noticias", "terminar", "musica", "volumen", "temporizador",
+            "cancelar_temporizador", "nota", "leer_notas", "borrar_notas", "llamar", "confirmar", "bateria",
+        ),
+    )
     val properties = JSONObject()
         .put("pregunta", string())
         .put("accion", string().put("enum", actions))
         .put("texto", string())
+        .put("segundos", JSONObject().put("type", "INTEGER"))
     val schema = JSONObject()
         .put("type", "OBJECT")
         .put("properties", properties)
         .put("required", JSONArray(listOf("pregunta", "accion", "texto")))
-        .put("propertyOrdering", JSONArray(listOf("pregunta", "accion", "texto")))
+        .put("propertyOrdering", JSONArray(listOf("pregunta", "accion", "texto", "segundos")))
     return JSONObject().put("responseMimeType", "application/json").put("responseSchema", schema)
 }
 
@@ -714,17 +750,11 @@ private fun askGemini(
             .put("data", Base64.encodeToString(question, Base64.NO_WRAP))
         parts.put(JSONObject().put("inline_data", audio))
     }
-    val contents = JSONArray()
-    for ((asked, answered) in history) {
-        contents.put(textContent("user", asked.ifBlank { "(pregunta por voz)" }))
-        val earlier = if (photo == null) {
-            JSONObject().put("pregunta", asked).put("accion", "responder").put("texto", answered).toString()
-        } else {
-            answered
-        }
-        contents.put(textContent("model", earlier))
+    if (history.isNotEmpty()) {
+        val earlier = history.joinToString("\n") { (asked, answered) -> "Usuario: $asked\nAsistente: $answered" }
+        parts.put(JSONObject().put("text", "Conversación anterior:\n$earlier"))
     }
-    contents.put(JSONObject().put("role", "user").put("parts", parts))
+    val contents = JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
     return generate(apiKey, contents, timeoutMs, if (photo == null) decisionFormat() else null)
 }
 
